@@ -171,6 +171,22 @@ def test_install_file_command_args(tmp_path):
         commands.InstallCommand(["install", "--file", str(package), "--cat-file", ""])
 
 
+def test_install_file_paths_are_uri_encoded(tmp_path):
+    from manage.urlutils import file_url_to_path
+
+    package = tmp_path / "python %20 #test.zip"
+    catalog = tmp_path / "catalog %25 #test.cat"
+    cmd = commands.InstallCommand([
+        "install", "--file", str(package), "--cat-file", str(catalog),
+    ])
+
+    assert commands.Path(file_url_to_path(cmd.file)) == commands.Path(package)
+    assert commands.Path(file_url_to_path(cmd.cat_file)) == commands.Path(catalog)
+    assert "%2520" in cmd.file
+    assert "%23" in cmd.file
+    assert "%2525" in cmd.cat_file
+
+
 def test_install_help_documents_direct_file_mode(assert_log):
     commands.InstallCommand(["install", "--help"]).help()
     help_text = next(message for message, _ in assert_log if "Install command" in message)

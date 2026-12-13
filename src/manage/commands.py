@@ -169,6 +169,11 @@ Arguments passed on the command line always override any config files.
 _NEXT = object()
 
 
+def _path_to_uri(value):
+    from urllib.parse import quote
+    return quote(Path(value).absolute().as_uri(), safe=":/")
+
+
 CLI_SCHEMA = {
     "v": ("log_level", logging.VERBOSE),
     "vv": ("log_level", logging.DEBUG),
@@ -933,12 +938,12 @@ Downloads new Python runtimes and sets up shortcuts and other registration.
             raise ArgumentError("--cat-file requires a non-empty catalog URI or path")
         if self.file and "://" not in self.file:
             try:
-                self.file = Path(self.file).absolute().as_uri()
+                self.file = _path_to_uri(self.file)
             except Exception as ex:
                 raise ArgumentError("Package source is not a valid path or URL") from ex
         if self.cat_file and "://" not in self.cat_file:
             try:
-                self.cat_file = Path(self.cat_file).absolute().as_uri()
+                self.cat_file = _path_to_uri(self.cat_file)
             except Exception as ex:
                 raise ArgumentError("Catalog source is not a valid path or URL") from ex
         if self.cat_file and not self.file:

@@ -341,6 +341,11 @@ def extract_package(package, prefix, calculate_dest=Path, *, on_progress=None, r
         total = len(items) if on_progress else 0
         for i, member in enumerate(items):
             on_progress((i * 100) // total)
+            member_path = member.filename.replace("/", "\\")
+            drive, root, _ = os.path.splitroot(member_path)
+            if drive or root or ":" in member_path:
+                warn_out_of_prefix.append(member.filename)
+                continue
             dest = calculate_dest(prefix, member.filename)
             if not dest:
                 continue
@@ -1118,14 +1123,41 @@ def execute(cmd):
         LOGGER.debug("END install_command.execute")
 
 
-def _execute_file_install(cmd):
-    import tempfile
-    import zipfile
+def _check_direct_file_target(cmd):
+    import os
+    from .urlutils import file_url_to_path
 
+    target = Path(os.path.realpath(cmd.target))
+    for label, source in (("package", cmd.file), ("catalog", cmd.cat_file)):
+        if not source or not str(source).casefold().startswith("file:"):
+            continue
+        source = Path(os.path.realpath(file_url_to_path(source)))
+        if source == target:
+            overlaps = True
+        else:
+            try:
+                source.relative_to(target)
+            except ValueError:
+                overlaps = False
+            else:
+                overlaps = True
+        if overlaps:
+            raise ArgumentError(
+                f"--target would delete the local {label} file. Choose a different target."
+            )
+
+
+def _execute_file_install(cmd):
     if cmd.automatic:
         if not cmd.automatic_install:
             raise AutomaticInstallDisabledError()
         raise ArgumentError("--file cannot be used for automatic installs")
+
+    if cmd.target:
+        _check_direct_file_target(cmd)
+
+    import tempfile
+    import zipfile
 
     temp_dir = Path(tempfile.mkdtemp(prefix="pymanager-"))
     package = temp_dir / "package.zip"

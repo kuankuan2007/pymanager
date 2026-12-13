@@ -7,7 +7,7 @@ from pathlib import Path as FilePath, PurePath
 from manage import install_command as IC
 from manage import installs
 from manage.commands import BaseCommand
-from manage.exceptions import InvalidInstallError, NoInstallFoundError
+from manage.exceptions import ArgumentError, InvalidInstallError, NoInstallFoundError
 from manage.logging import LOGGER
 from manage.pathutils import Path
 
@@ -565,6 +565,46 @@ def test_execute_file_install_target_does_not_replace_existing_managed_install(m
     assert not calls[0][2].parent.exists()
 
 
+def test_execute_file_install_target_rejects_package_inside_target(tmp_path):
+    target = tmp_path / "target"
+    target.mkdir()
+    package = _write_direct_package(target / "python.zip")
+    sentinel = target / "keep.txt"
+    sentinel.write_text("unchanged")
+
+    cmd = InstallCommandTestCmd(tmp_path, dry_run=False, target="target")
+    cmd.file = package.as_uri()
+    cmd.cat_file = None
+    cmd.get_installs = lambda: pytest.fail("target installs do not query managed installs")
+
+    with pytest.raises(ArgumentError, match="would delete the local package file"):
+        IC.execute(cmd)
+
+    assert package.is_file()
+    assert sentinel.read_text() == "unchanged"
+    assert not (target / "python.exe").exists()
+
+
+def test_execute_file_install_target_rejects_catalog_inside_target(tmp_path):
+    target = tmp_path / "target"
+    target.mkdir()
+    package = _write_direct_package(tmp_path / "python.zip")
+    catalog = target / "python.zip.cat"
+    catalog.write_bytes(b"catalog")
+
+    cmd = InstallCommandTestCmd(tmp_path, dry_run=False, target="target")
+    cmd.file = package.as_uri()
+    cmd.cat_file = catalog.as_uri()
+    cmd.get_installs = lambda: pytest.fail("target installs do not query managed installs")
+
+    with pytest.raises(ArgumentError, match="would delete the local catalog file"):
+        IC.execute(cmd)
+
+    assert package.is_file()
+    assert catalog.read_bytes() == b"catalog"
+    assert not (target / "python.exe").exists()
+
+
 def test_execute_file_install_force_reuses_install_identity_and_version(monkeypatch, tmp_path):
     package = _write_direct_package(tmp_path / "python.zip")
     cmd = InstallCommandTestCmd(tmp_path, dry_run=True, force=True)
@@ -770,6 +810,25 @@ def test_extract_package_streaming(tmp_path, monkeypatch, suffix, repair):
     assert progress[0] == 0
     assert 100 in progress
     assert (None in progress) == (not repair)
+
+
+def test_extract_package_blocks_parent_paths(tmp_path, assert_log):
+    package = tmp_path / "path-traversal.zip"
+    prefix = Path(tmp_path) / "runtime"
+    with zipfile.ZipFile(package, "w") as zf:
+        zf.writestr("../outside.txt", b"outside")
+        zf.writestr("nested/../../outside-nested.txt", b"outside")
+        zf.writestr("C:/outside-drive.txt", b"outside")
+        zf.writestr("\\rooted.txt", b"outside")
+        zf.writestr("safe/alternate:stream.txt", b"outside")
+        zf.writestr("safe/inside.txt", b"inside")
+
+    IC.extract_package(package, prefix)
+
+    assert (tmp_path / "outside.txt").is_file() is False
+    assert (tmp_path / "outside-nested.txt").is_file() is False
+    assert (tmp_path / "runtime" / "safe" / "inside.txt").read_bytes() == b"inside"
+    assert_log(assert_log.skip_until("Package attempted to extract outside of its prefix"))
 
 
 def test_print_cli_shortcuts(patched_installs, assert_log, monkeypatch, tmp_path):
