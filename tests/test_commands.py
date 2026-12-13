@@ -118,3 +118,61 @@ def test_install_command_args():
     ]:
         cmd = commands.InstallCommand(args)
         assert cmd.log_file == "C:\\LOG.txt"
+
+
+def test_install_file_command_args(tmp_path):
+    package = tmp_path / "python package.zip"
+    catalog = tmp_path / "package.cat"
+    target = tmp_path / "target"
+
+    cmd = commands.InstallCommand([
+        "install", "--file", str(package), "--cat-file", str(catalog),
+        "--target", str(target), "--force",
+    ])
+    assert str(cmd.file).startswith("file:")
+    assert str(cmd.cat_file).startswith("file:")
+    assert cmd.target == commands.Path(target).absolute()
+    assert cmd.force
+
+    cmd = commands.InstallCommand(["install", "--file=https://example.com/python.zip"])
+    assert cmd.file == "https://example.com/python.zip"
+
+    with pytest.raises(ArgumentError, match="only be used with --file"):
+        commands.InstallCommand(["install", "--cat-file", str(catalog)])
+
+    with pytest.raises(ArgumentError, match="runtime tags"):
+        commands.InstallCommand(["install", "--file", str(package), "3.13"])
+
+    with pytest.raises(ArgumentError, match="--source"):
+        commands.InstallCommand([
+            "install", "--file", str(package), "--source", "https://example.com/index.json",
+        ])
+
+    with pytest.raises(ArgumentError, match="--download"):
+        commands.InstallCommand([
+            "install", "--file", str(package), "--download", str(tmp_path / "bundle"),
+        ])
+
+    with pytest.raises(ArgumentError, match="--by-id"):
+        commands.InstallCommand(["install", "--file", str(package), "--by-id"])
+
+    with pytest.raises(ArgumentError, match="Expected a value for --file"):
+        commands.InstallCommand(["install", "--file"])
+
+    with pytest.raises(ArgumentError, match="Expected a value for --cat-file"):
+        commands.InstallCommand([
+            "install", "--file", str(package), "--cat-file",
+        ])
+
+    with pytest.raises(ArgumentError, match="non-empty package"):
+        commands.InstallCommand(["install", "--file", ""])
+
+    with pytest.raises(ArgumentError, match="non-empty catalog"):
+        commands.InstallCommand(["install", "--file", str(package), "--cat-file", ""])
+
+
+def test_install_help_documents_direct_file_mode(assert_log):
+    commands.InstallCommand(["install", "--help"]).help()
+    help_text = next(message for message, _ in assert_log if "Install command" in message)
+    assert "--file=<URI|PATH>" in help_text
+    assert "If omitted, signature and archive hash checks are skipped." in help_text

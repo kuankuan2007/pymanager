@@ -1,13 +1,730 @@
 import json
 import os
 import pytest
-from pathlib import Path, PurePath
+import zipfile
+from pathlib import Path as FilePath, PurePath
 
 from manage import install_command as IC
 from manage import installs
 from manage.commands import BaseCommand
-from manage.exceptions import NoInstallFoundError
+from manage.exceptions import InvalidInstallError, NoInstallFoundError
 from manage.logging import LOGGER
+from manage.pathutils import Path
+
+
+class SilentProgressPrinter:
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def __enter__(self):
+        return lambda *_: None
+
+    def __exit__(self, *args):
+        return False
+
+
+def _write_direct_package(path, *, install=None, extra_files=()):
+    metadata = {
+        "schema": 1,
+        "id": "pythoncore-test-64",
+        "sort-version": "3.13.1",
+        "company": "PythonCore",
+        "tag": "3.13-64",
+        "install-for": ["3.13-64"],
+        "run-for": [{"tag": "3.13-64", "target": "python.exe"}],
+        "alias": [{"name": "python3.13.exe", "target": "python.exe"}],
+        "display-name": "Test Python 3.13.1",
+        "executable": ".\\python.exe",
+        "url": "https://example.com/python.zip",
+    }
+    metadata.update(install or {})
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("__install__.json", json.dumps(metadata))
+        zf.writestr("python.exe", b"test executable")
+        for name, content in extra_files:
+            zf.writestr(name, content)
+    return path
+
+
+def test_read_install_from_package(tmp_path):
+    package = _write_direct_package(tmp_path / "python.zip")
+
+    install = IC._read_install_from_package(package, "file:///python.zip")
+
+    assert install["id"] == "pythoncore-test-64"
+    assert install["sort-version"] == "3.13.1"
+    assert install["executable"] == ".\\python.exe"
+
+
+@pytest.mark.parametrize("metadata_entries", [
+    [],
+    [("nested/__install__.json", json.dumps({"schema": 1}))],
+    [("__install__.json", "not json")],
+])
+def test_read_install_from_package_rejects_missing_or_invalid_metadata(tmp_path, metadata_entries):
+    package = tmp_path / "invalid.zip"
+    with zipfile.ZipFile(package, "w") as zf:
+        for name, content in metadata_entries:
+            zf.writestr(name, content)
+
+    with pytest.raises(InvalidInstallError):
+        IC._read_install_from_package(package, "file:///invalid.zip")
+
+
+def test_read_install_from_package_rejects_duplicate_root_metadata(tmp_path):
+    package = tmp_path / "duplicate.zip"
+    with pytest.warns(UserWarning, match="Duplicate name"):
+        with zipfile.ZipFile(package, "w") as zf:
+            zf.writestr("__install__.json", json.dumps({"schema": 1}))
+            zf.writestr("__install__.json", json.dumps({"schema": 1}))
+
+    with pytest.raises(InvalidInstallError, match="exactly one"):
+        IC._read_install_from_package(package, "file:///duplicate.zip")
+
+
+@pytest.mark.parametrize("changes", [
+    {"id": "../outside"},
+    {"id": "CON"},
+    {"id": "bad?name"},
+    {"id": ""},
+    {"executable": "../outside.exe"},
+    {"executable": "missing.exe"},
+    {"run-for": [{"tag": "3.13-64", "target": "missing.exe"}]},
+    {"alias": [{"name": "python3.13.exe", "target": "../outside.exe"}]},
+    {"alias": [{"name": "bad/name.exe", "target": "python.exe"}]},
+    {"install-for": []},
+    {"install-for": [""]},
+    {"run-for": []},
+    {"company": ""},
+    {"tag": ""},
+    {"display-name": ""},
+])
+def test_read_install_from_package_rejects_incomplete_metadata(tmp_path, changes):
+    package = _write_direct_package(tmp_path / "invalid.zip", install=changes)
+
+    with pytest.raises(InvalidInstallError):
+        IC._read_install_from_package(package, "file:///invalid.zip")
+
+
+def test_download_direct_file_uses_existing_urlretrieve(monkeypatch, tmp_path):
+    calls = []
+
+    def retrieve(url, dest, **kwargs):
+        calls.append((url, dest, kwargs))
+        dest.write_bytes(b"package")
+
+    monkeypatch.setattr(IC, "_urlretrieve", retrieve)
+
+    class Cmd:
+        username = None
+        password = None
+        ask_yn = staticmethod(lambda *_: True)
+
+    dest = tmp_path / "temporary" / "package.zip"
+    IC._download_direct_file(Cmd(), "https://example.com/package.zip", dest)
+
+    assert dest.read_bytes() == b"package"
+    assert calls[0][0] == "https://example.com/package.zip"
+    assert calls[0][1] == dest
+    assert calls[0][2]["proxy_info"] is not None
+
+
+def test_execute_file_install_reuses_existing_install_flow(monkeypatch, tmp_path, assert_log):
+    package = _write_direct_package(tmp_path / "python.zip")
+    cmd = InstallCommandTestCmd(
+        tmp_path, dry_run=False, force=True, target="target",
+    )
+    cmd.file = package.as_uri()
+    cmd.cat_file = None
+    cmd.install_dir = tmp_path / "install"
+    cmd.get_installs = lambda: []
+    calls = []
+
+    def direct_download(_cmd, _source, dest, **kwargs):
+        import shutil
+        shutil.copyfile(package, dest)
+        calls.append(("download", dest))
+        return dest
+
+    def install_one(_cmd, source, install, *, target=None, package=None):
+        calls.append(("install", source, install["id"], target, package))
+
+    monkeypatch.setattr(IC, "_download_direct_file", direct_download)
+    monkeypatch.setattr(IC, "_install_one", install_one)
+    monkeypatch.setattr(IC, "update_all_shortcuts", lambda _cmd: calls.append(("shortcuts",)))
+    monkeypatch.setattr(IC, "print_cli_shortcuts", lambda _cmd: calls.append(("print",)))
+
+    IC.execute(cmd)
+
+    assert calls[0][0] == "download"
+    assert calls[1] == ("install", None, "pythoncore-test-64", cmd.target, calls[0][1])
+    assert calls[2:] == []
+    assert package.is_file()
+    assert not calls[1][-1].parent.exists()
+    assert_log(assert_log.skip_until("No catalog was provided"))
+
+
+def test_execute_file_install_verifies_catalog_before_install(monkeypatch, tmp_path, assert_log):
+    package = _write_direct_package(tmp_path / "python.zip")
+    catalog = tmp_path / "python.zip.cat"
+    catalog.write_bytes(b"signed catalog")
+    cmd = InstallCommandTestCmd(tmp_path, dry_run=True, force=True)
+    cmd.file = package.as_uri()
+    cmd.cat_file = catalog.as_uri()
+    cmd.get_installs = lambda: []
+    calls = []
+
+    def direct_download(_cmd, source, dest, **kwargs):
+        import shutil
+        shutil.copyfile(package if source == cmd.file else catalog, dest)
+        calls.append(("download", source, dest))
+        return dest
+
+    class Native:
+        @staticmethod
+        def verify_trust(*args):
+            calls.append(("verify", *args))
+
+    monkeypatch.setitem(__import__("sys").modules, "_native", Native)
+    monkeypatch.setattr(IC, "_download_direct_file", direct_download)
+    monkeypatch.setattr(IC, "_install_one", lambda *args, **kwargs: calls.append(("install", args, kwargs)))
+    monkeypatch.setattr(IC, "update_all_shortcuts", lambda _cmd: None)
+    monkeypatch.setattr(IC, "print_cli_shortcuts", lambda _cmd: None)
+
+    IC.execute(cmd)
+
+    assert [c[0] for c in calls] == ["download", "download", "verify", "install"]
+    assert calls[2][1] == calls[0][2]
+    assert calls[2][2] == calls[1][2]
+    assert calls[-1][2]["package"] == calls[0][2]
+    assert not calls[0][2].parent.exists()
+    assert_log(assert_log.skip_until("The package catalog signature was successfully verified."))
+
+
+def test_execute_file_install_catalog_failure_aborts(monkeypatch, tmp_path, assert_log):
+    package = _write_direct_package(tmp_path / "python.zip")
+    catalog = tmp_path / "python.zip.cat"
+    catalog.write_bytes(b"invalid catalog")
+    cmd = InstallCommandTestCmd(tmp_path, dry_run=True, force=True)
+    cmd.file = package.as_uri()
+    cmd.cat_file = catalog.as_uri()
+    calls = []
+
+    def direct_download(_cmd, source, dest, **kwargs):
+        import shutil
+        shutil.copyfile(package if source == cmd.file else catalog, dest)
+        return dest
+
+    class Native:
+        @staticmethod
+        def verify_trust(*args):
+            raise OSError("catalog does not contain package hash")
+
+    monkeypatch.setitem(__import__("sys").modules, "_native", Native)
+    monkeypatch.setattr(IC, "_download_direct_file", direct_download)
+    monkeypatch.setattr(IC, "_install_one", lambda *args, **kwargs: calls.append("install"))
+
+    with pytest.raises(SystemExit) as ex:
+        IC.execute(cmd)
+
+    assert ex.value.code != 0
+    assert calls == []
+    assert_log(assert_log.skip_until("The package catalog could not be verified"))
+
+
+def test_execute_file_install_catalog_network_failure_aborts(monkeypatch, tmp_path, assert_log):
+    package = _write_direct_package(tmp_path / "python.zip")
+    cmd = InstallCommandTestCmd(tmp_path, dry_run=True, force=True)
+    cmd.file = package.as_uri()
+    cmd.cat_file = "https://example.invalid/python.zip.cat"
+    calls = []
+
+    def direct_download(_cmd, source, dest, **kwargs):
+        if source == cmd.cat_file:
+            raise OSError("catalog connection failed")
+        import shutil
+        shutil.copyfile(package, dest)
+        return dest
+
+    monkeypatch.setattr(IC, "_download_direct_file", direct_download)
+    monkeypatch.setattr(IC, "_install_one", lambda *args, **kwargs: calls.append("install"))
+
+    with pytest.raises(SystemExit) as ex:
+        IC.execute(cmd)
+
+    assert ex.value.code != 0
+    assert calls == []
+    assert_log(assert_log.skip_until("Unable to install package from"))
+
+
+def test_execute_file_install_catalog_validation_precedes_metadata_read(monkeypatch, tmp_path):
+    package = _write_direct_package(tmp_path / "python.zip")
+    catalog = tmp_path / "python.zip.cat"
+    catalog.write_bytes(b"catalog")
+    cmd = InstallCommandTestCmd(tmp_path, dry_run=True, force=True)
+    cmd.file = package.as_uri()
+    cmd.cat_file = catalog.as_uri()
+    calls = []
+
+    def direct_download(_cmd, source, dest, **kwargs):
+        import shutil
+        shutil.copyfile(package if source == cmd.file else catalog, dest)
+        return dest
+
+    class Native:
+        @staticmethod
+        def verify_trust(*args):
+            calls.append("verify")
+
+    monkeypatch.setitem(__import__("sys").modules, "_native", Native)
+    monkeypatch.setattr(IC, "_download_direct_file", direct_download)
+    monkeypatch.setattr(IC, "_read_install_from_package", lambda *args: calls.append("metadata") or {})
+    monkeypatch.setattr(IC, "_install_one", lambda *args, **kwargs: calls.append("install"))
+
+    with pytest.raises(SystemExit):
+        IC.execute(cmd)
+
+    assert calls == ["verify", "metadata"]
+
+
+def test_execute_file_install_invalid_metadata_prevents_target_changes(monkeypatch, tmp_path):
+    package = _write_direct_package(
+        tmp_path / "python.zip",
+        install={"id": "../outside"},
+    )
+    cmd = InstallCommandTestCmd(tmp_path, dry_run=False, force=True, target="target")
+    cmd.file = package.as_uri()
+    cmd.cat_file = None
+    target = tmp_path / "target"
+    target.mkdir()
+    sentinel = target / "keep.txt"
+    sentinel.write_text("unchanged")
+
+    def direct_download(_cmd, _source, dest, **kwargs):
+        import shutil
+        shutil.copyfile(package, dest)
+        return dest
+
+    monkeypatch.setattr(IC, "_download_direct_file", direct_download)
+
+    with pytest.raises(SystemExit) as ex:
+        IC.execute(cmd)
+
+    assert ex.value.code != 0
+    assert sentinel.read_text() == "unchanged"
+
+
+def test_execute_file_install_invalid_metadata_preserves_existing_id(monkeypatch, tmp_path):
+    package = _write_direct_package(
+        tmp_path / "python.zip",
+        install={"id": "../outside"},
+    )
+    cmd = InstallCommandTestCmd(tmp_path, dry_run=False, force=True)
+    cmd.file = package.as_uri()
+    cmd.cat_file = None
+    cmd.install_dir = tmp_path / "install"
+    existing = cmd.install_dir / "pythoncore-test-64"
+    existing.mkdir(parents=True)
+    sentinel = existing / "keep.txt"
+    sentinel.write_text("installed runtime untouched")
+    cmd.get_installs = lambda: []
+
+    def direct_download(_cmd, _source, dest, **kwargs):
+        import shutil
+        shutil.copyfile(package, dest)
+        return dest
+
+    monkeypatch.setattr(IC, "_download_direct_file", direct_download)
+
+    with pytest.raises(SystemExit) as ex:
+        IC.execute(cmd)
+
+    assert ex.value.code != 0
+    assert sentinel.read_text() == "installed runtime untouched"
+
+
+def test_execute_file_install_without_catalog_skips_package_hash_validation(monkeypatch, tmp_path, assert_log):
+    package = _write_direct_package(
+        tmp_path / "python.zip",
+        install={"hash": {"sha256": "0" * 64}},
+    )
+    cmd = InstallCommandTestCmd(tmp_path, dry_run=True, force=True)
+    cmd.file = package.as_uri()
+    cmd.cat_file = None
+    cmd.get_installs = lambda: []
+    calls = []
+
+    def direct_download(_cmd, _source, dest, **kwargs):
+        import shutil
+        shutil.copyfile(package, dest)
+        return dest
+
+    monkeypatch.setattr(IC, "_download_direct_file", direct_download)
+    monkeypatch.setattr(IC, "_install_one", lambda *args, **kwargs: calls.append("install"))
+    monkeypatch.setattr(IC, "update_all_shortcuts", lambda _cmd: None)
+    monkeypatch.setattr(IC, "print_cli_shortcuts", lambda _cmd: None)
+
+    IC.execute(cmd)
+
+    assert calls == ["install"]
+    assert_log(assert_log.skip_until("No catalog was provided"))
+
+
+def test_execute_file_install_target_uses_existing_extraction_path(monkeypatch, tmp_path):
+    package = _write_direct_package(tmp_path / "python.zip")
+    target = tmp_path / "extract-target"
+    cmd = InstallCommandTestCmd(tmp_path, dry_run=False, force=True, target="extract-target")
+    cmd.file = package.as_uri()
+    cmd.cat_file = None
+    cmd.get_installs = lambda: pytest.fail("--target should not enumerate managed installs")
+
+    def direct_download(_cmd, _source, dest, **kwargs):
+        import shutil
+        shutil.copyfile(package, dest)
+        return dest
+
+    monkeypatch.setattr(IC, "_download_direct_file", direct_download)
+    IC.execute(cmd)
+
+    assert (target / "python.exe").read_bytes() == b"test executable"
+    assert not (target / "__install__.json").exists()
+
+
+def test_execute_file_install_does_not_store_temporary_source_url(monkeypatch, tmp_path):
+    package = _write_direct_package(tmp_path / "python.zip")
+    cmd = InstallCommandTestCmd(tmp_path, dry_run=True, force=True)
+    cmd.file = package.as_uri()
+    cmd.cat_file = None
+    cmd.get_installs = lambda: []
+    received = []
+
+    def direct_download(_cmd, _source, dest, **kwargs):
+        import shutil
+        shutil.copyfile(package, dest)
+        return dest
+
+    monkeypatch.setattr(IC, "_download_direct_file", direct_download)
+    monkeypatch.setattr(IC, "_install_one", lambda _cmd, source, install, **kwargs:
+                        received.append((source, install.copy())))
+    monkeypatch.setattr(IC, "update_all_shortcuts", lambda _cmd: None)
+    monkeypatch.setattr(IC, "print_cli_shortcuts", lambda _cmd: None)
+
+    IC.execute(cmd)
+
+    assert received[0][0] is None
+    assert "source" not in received[0][1]
+    assert received[0][1]["url"] == "https://example.com/python.zip"
+
+
+def test_execute_file_install_managed_runtime_creates_install_metadata(monkeypatch, tmp_path):
+    package = _write_direct_package(tmp_path / "python.zip")
+    cmd = InstallCommandTestCmd(tmp_path, dry_run=False, force=True)
+    cmd.file = package.as_uri()
+    cmd.cat_file = None
+    cmd.install_dir = tmp_path / "managed"
+    cmd.global_dir = None
+    cmd.get_installs = lambda: []
+
+    def direct_download(_cmd, _source, dest, **kwargs):
+        import shutil
+        shutil.copyfile(package, dest)
+        return dest
+
+    monkeypatch.setattr(IC, "_download_direct_file", direct_download)
+    monkeypatch.setattr(IC, "update_all_shortcuts", lambda _cmd: None)
+    monkeypatch.setattr(IC, "print_cli_shortcuts", lambda _cmd: None)
+
+    IC.execute(cmd)
+
+    installed = cmd.install_dir / "pythoncore-test-64"
+    saved = json.loads((installed / "__install__.json").read_text())
+    assert saved["id"] == "pythoncore-test-64"
+    assert saved["executable"] == ".\\python.exe"
+    assert (installed / "python.exe").read_bytes() == b"test executable"
+    assert package.is_file()
+
+
+def test_execute_file_install_with_catalog_verifies_embedded_hash(monkeypatch, tmp_path, assert_log):
+    package = _write_direct_package(
+        tmp_path / "python.zip",
+        install={"hash": {"sha256": "0" * 64}},
+    )
+    catalog = tmp_path / "python.zip.cat"
+    catalog.write_bytes(b"valid catalog")
+    cmd = InstallCommandTestCmd(tmp_path, dry_run=True, force=True)
+    cmd.file = package.as_uri()
+    cmd.cat_file = catalog.as_uri()
+    monkeypatch.setattr(IC, "ProgressPrinter", SilentProgressPrinter)
+
+    def direct_download(_cmd, source, dest, **kwargs):
+        import shutil
+        shutil.copyfile(package if source == cmd.file else catalog, dest)
+        return dest
+
+    class Native:
+        @staticmethod
+        def verify_trust(*_args):
+            return None
+
+    monkeypatch.setitem(__import__("sys").modules, "_native", Native)
+    monkeypatch.setattr(IC, "_download_direct_file", direct_download)
+
+    with pytest.raises(SystemExit) as ex:
+        IC.execute(cmd)
+
+    assert ex.value.code != 0
+    assert_log(assert_log.skip_until("Unable to install package from"))
+
+
+def test_execute_file_install_from_example_output_metadata(monkeypatch, tmp_path):
+    example_dir = FilePath(__file__).absolute().parent.parent / "example_output"
+    examples = sorted(example_dir.glob("python-3.13.18-*.zip"))
+    if not examples:
+        pytest.skip("example_output package set is not present")
+
+    original_prefix = tmp_path / "direct-prefix"
+    for index, example_package in enumerate(examples):
+        cmd = InstallCommandTestCmd(tmp_path / str(index), dry_run=True, force=True)
+        cmd.install_dir = original_prefix
+        cmd.file = example_package.as_uri()
+        cmd.cat_file = None
+        cmd.get_installs = lambda: []
+        received = []
+
+        def direct_download(_cmd, _source, dest, **kwargs):
+            import shutil
+            shutil.copyfile(example_package, dest)
+            return dest
+
+        monkeypatch.setattr(IC, "_download_direct_file", direct_download)
+        monkeypatch.setattr(IC, "_install_one", lambda _cmd, source, install, **kwargs:
+                            received.append((source, install["id"], install["tag"])))
+        monkeypatch.setattr(IC, "update_all_shortcuts", lambda _cmd: None)
+        monkeypatch.setattr(IC, "print_cli_shortcuts", lambda _cmd: None)
+
+        IC.execute(cmd)
+
+        assert len(received) == 1
+        assert received[0][0] is None
+        assert received[0][1].startswith("pythoncore-3.13")
+
+
+def test_execute_file_install_from_official_package_metadata(monkeypatch, tmp_path):
+    example_package = FilePath(__file__).absolute().parent.parent / "example" / "pythoncore-3.15-64-3.15.3.zip"
+    if not example_package.is_file():
+        pytest.skip("official example package is not present")
+
+    cmd = InstallCommandTestCmd(tmp_path, dry_run=True, force=True)
+    cmd.install_dir = tmp_path / "direct-prefix"
+    cmd.file = example_package.as_uri()
+    cmd.cat_file = None
+    cmd.get_installs = lambda: []
+    received = []
+
+    def direct_download(_cmd, _source, dest, **kwargs):
+        import shutil
+        shutil.copyfile(example_package, dest)
+        return dest
+
+    monkeypatch.setattr(IC, "_download_direct_file", direct_download)
+    monkeypatch.setattr(IC, "_install_one", lambda _cmd, source, install, **kwargs:
+                        received.append((source, install["id"], install["tag"])))
+    monkeypatch.setattr(IC, "update_all_shortcuts", lambda _cmd: None)
+    monkeypatch.setattr(IC, "print_cli_shortcuts", lambda _cmd: None)
+
+    IC.execute(cmd)
+
+    assert received == [(None, "pythoncore-3.15-64", "3.15-64")]
+
+
+def test_execute_file_install_target_does_not_replace_existing_managed_install(monkeypatch, tmp_path):
+    package = _write_direct_package(tmp_path / "python.zip")
+    cmd = InstallCommandTestCmd(tmp_path, dry_run=True, force=True, target="extract-here")
+    cmd.file = package.as_uri()
+    cmd.cat_file = None
+    cmd.get_installs = lambda: pytest.fail("--target must not query or replace managed installs")
+    calls = []
+
+    def direct_download(_cmd, _source, dest, **kwargs):
+        import shutil
+        shutil.copyfile(package, dest)
+        return dest
+
+    monkeypatch.setattr(IC, "_download_direct_file", direct_download)
+    monkeypatch.setattr(IC, "_install_one", lambda _cmd, source, _install, *, target=None, package=None:
+                        calls.append((source, target, package)))
+    monkeypatch.setattr(IC, "update_all_shortcuts", lambda _cmd: pytest.fail("target installs do not refresh managed shortcuts"))
+    monkeypatch.setattr(IC, "print_cli_shortcuts", lambda _cmd: pytest.fail("target installs do not print managed shortcuts"))
+
+    IC.execute(cmd)
+
+    assert len(calls) == 1
+    assert calls[0][0] is None
+    assert calls[0][1] == cmd.target
+    assert calls[0][2].name == "package.zip"
+    assert not calls[0][2].parent.exists()
+
+
+def test_execute_file_install_force_reuses_install_identity_and_version(monkeypatch, tmp_path):
+    package = _write_direct_package(tmp_path / "python.zip")
+    cmd = InstallCommandTestCmd(tmp_path, dry_run=True, force=True)
+    cmd.file = package.as_uri()
+    cmd.cat_file = None
+    cmd.get_installs = lambda: [{
+        "id": "pythoncore-test-64",
+        "sort-version": "3.13.0",
+        "display-name": "Old Test Python",
+    }]
+    calls = []
+
+    def direct_download(_cmd, _source, dest, **kwargs):
+        import shutil
+        shutil.copyfile(package, dest)
+        return dest
+
+    monkeypatch.setattr(IC, "_download_direct_file", direct_download)
+    monkeypatch.setattr(IC, "_install_one", lambda _cmd, source, install, **kwargs:
+                        calls.append((source, install["id"], install["sort-version"])))
+    monkeypatch.setattr(IC, "update_all_shortcuts", lambda _cmd: None)
+    monkeypatch.setattr(IC, "print_cli_shortcuts", lambda _cmd: None)
+
+    IC.execute(cmd)
+
+    assert calls == [(None, "pythoncore-test-64", "3.13.1")]
+
+
+def test_execute_file_install_repair_uses_supplied_package_metadata(monkeypatch, tmp_path):
+    package = _write_direct_package(tmp_path / "python.zip")
+    cmd = InstallCommandTestCmd(tmp_path, dry_run=True, force=False, repair=True)
+    cmd.file = package.as_uri()
+    cmd.cat_file = None
+    cmd.get_installs = lambda: [{
+        "id": "pythoncore-test-64",
+        "sort-version": "3.13.0",
+        "display-name": "Old Test Python",
+    }]
+    received = []
+
+    def direct_download(_cmd, _source, dest, **kwargs):
+        import shutil
+        shutil.copyfile(package, dest)
+        return dest
+
+    monkeypatch.setattr(IC, "_download_direct_file", direct_download)
+    monkeypatch.setattr(IC, "_install_one", lambda _cmd, source, install, **kwargs:
+                        received.append((source, install["sort-version"])))
+    monkeypatch.setattr(IC, "update_all_shortcuts", lambda _cmd: None)
+    monkeypatch.setattr(IC, "print_cli_shortcuts", lambda _cmd: None)
+
+    IC.execute(cmd)
+
+    assert received == [(None, "3.13.1")]
+
+
+def test_execute_file_install_update_skips_when_package_is_not_newer(monkeypatch, tmp_path):
+    package = _write_direct_package(tmp_path / "python.zip")
+    cmd = InstallCommandTestCmd(tmp_path, dry_run=True, force=False, update=True)
+    cmd.file = package.as_uri()
+    cmd.cat_file = None
+    cmd.get_installs = lambda: [{
+        "id": "pythoncore-test-64",
+        "sort-version": "3.13.1",
+        "display-name": "Test Python 3.13.1",
+    }]
+    calls = []
+
+    def direct_download(_cmd, _source, dest, **kwargs):
+        import shutil
+        shutil.copyfile(package, dest)
+        return dest
+
+    monkeypatch.setattr(IC, "_download_direct_file", direct_download)
+    monkeypatch.setattr(IC, "_install_one", lambda *args, **kwargs: calls.append("install"))
+
+    IC.execute(cmd)
+
+    assert calls == []
+
+
+def test_execute_file_install_aborted_conflict_does_not_install(monkeypatch, tmp_path):
+    package = _write_direct_package(tmp_path / "python.zip")
+    cmd = InstallCommandTestCmd(tmp_path, dry_run=True, force=False)
+    cmd.file = package.as_uri()
+    cmd.cat_file = None
+    cmd.get_installs = lambda: [{
+        "id": "pythoncore-test-64",
+        "sort-version": "3.13.0",
+        "display-name": "Old Test Python",
+        "company": "PythonCore",
+        "tag": "3.12-64",
+    }]
+    cmd.confirm_conflict = False
+    cmd.ask_yn = lambda prompt, *args: cmd.confirm_conflict
+    calls = []
+
+    def direct_download(_cmd, _source, dest, **kwargs):
+        import shutil
+        shutil.copyfile(package, dest)
+        return dest
+
+    monkeypatch.setattr(IC, "_download_direct_file", direct_download)
+    monkeypatch.setattr(IC, "_install_one", lambda *args, **kwargs: calls.append("install"))
+
+    IC.execute(cmd)
+
+    assert calls == []
+
+
+def test_execute_file_install_rejects_bad_embedded_hash(monkeypatch, tmp_path, assert_log):
+    package = _write_direct_package(
+        tmp_path / "python.zip",
+        install={"hash": {"sha256": "not-a-hash"}},
+    )
+    cmd = InstallCommandTestCmd(tmp_path, dry_run=True, force=True)
+    cmd.file = package.as_uri()
+    cmd.cat_file = None
+    monkeypatch.setattr(IC, "ProgressPrinter", SilentProgressPrinter)
+
+    with pytest.raises(SystemExit) as ex:
+        IC.execute(cmd)
+
+    assert ex.value.code != 0
+    assert_log(assert_log.skip_until("Unable to install package from"))
+
+
+def test_execute_file_install_direct_download_error_is_reported(monkeypatch, tmp_path, assert_log):
+    cmd = InstallCommandTestCmd(tmp_path, dry_run=True, force=True)
+    cmd.file = "https://example.invalid/python.zip"
+    cmd.cat_file = None
+
+    def fail_download(_cmd, source, dest, **kwargs):
+        raise OSError("connection failed")
+
+    monkeypatch.setattr(IC, "_download_direct_file", fail_download)
+
+    with pytest.raises(SystemExit) as ex:
+        IC.execute(cmd)
+
+    assert ex.value.code != 0
+    assert_log(assert_log.skip_until("Unable to install package from %s: %s"))
+
+
+def test_execute_file_install_accepts_real_local_path(monkeypatch, tmp_path):
+    package = _write_direct_package(tmp_path / "python.zip")
+    cmd = InstallCommandTestCmd(tmp_path, dry_run=True, force=True)
+    cmd.file = str(package)
+    cmd.cat_file = None
+    cmd.get_installs = lambda: []
+    received = []
+
+    monkeypatch.setattr(IC, "_install_one", lambda _cmd, source, install, **kwargs:
+                        received.append((source, install["id"])))
+    monkeypatch.setattr(IC, "update_all_shortcuts", lambda _cmd: None)
+    monkeypatch.setattr(IC, "print_cli_shortcuts", lambda _cmd: None)
+
+    IC.execute(cmd)
+
+    assert received == [(None, "pythoncore-test-64")]
 
 
 @pytest.mark.parametrize("suffix", [".zip", ".nupkg"])
@@ -373,6 +1090,12 @@ class InstallCommandTestCmd:
         self.download = kwargs.pop("download", None)
         if self.download:
             self.download = tmp_path / self.download
+        self.file = kwargs.pop("file", None)
+        self.cat_file = kwargs.pop("cat_file", None)
+        self.install_dir = tmp_path / kwargs.pop("install_dir", "pkgs")
+        self.global_dir = kwargs.pop("global_dir", tmp_path / "bin")
+        self.preserve_site_on_upgrade = kwargs.pop("preserve_site_on_upgrade", True)
+        self.confirm_conflict = kwargs.pop("confirm_conflict", True)
         self.download_dir = tmp_path / kwargs.pop("download_dir", "_cache")
         self.dry_run = kwargs.pop("dry_run", True)
         self.fallback_source = kwargs.pop("fallback_source", None)
@@ -428,7 +1151,7 @@ class InstallCommandTestCmd:
 
     def ask_yn(self, prompt, *args):
         LOGGER.info(prompt, *args)
-        return True
+        return self.confirm_conflict
 
     def get_log_file(self):
         return self.log_file

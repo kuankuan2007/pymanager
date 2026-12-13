@@ -7,6 +7,7 @@ from .exceptions import (
     HashMismatchError,
     FilesInUseError,
     NoInstallFoundError,
+    InvalidInstallError,
 )
 from .fsutils import ensure_tree, rmtree, unlink
 from .indexutils import Index
@@ -36,6 +37,154 @@ def _multihash(file, hashes):
             raise HashMismatchError(f"Hash mismatch: {alg}:{actual} (expected {expect})")
         else:
             LOGGER.debug("%s digest: %s (matched)", alg, actual)
+
+
+def _package_path(value, field):
+    if not isinstance(value, str) or not value:
+        raise InvalidInstallError(f"Package metadata has an invalid {field} path.")
+    path = value.replace("\\", "/")
+    while path.startswith("./"):
+        path = path[2:]
+    if path.startswith("/") or ":" in path:
+        raise InvalidInstallError(f"Package metadata has an unsafe {field} path.")
+    parts = path.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise InvalidInstallError(f"Package metadata has an unsafe {field} path.")
+    return "/".join(parts)
+
+
+def _read_install_from_package(package, source_url):
+    import hashlib
+    import zipfile
+
+    try:
+        with zipfile.ZipFile(package, "r") as zf:
+            metadata = [i for i in zf.infolist() if i.filename == "__install__.json"]
+            if len(metadata) != 1 or metadata[0].is_dir():
+                raise InvalidInstallError(
+                    "Package must contain exactly one __install__.json at its root."
+                )
+            with zf.open(metadata[0]) as f:
+                raw_install = json.load(f)
+
+            try:
+                install = Index(source_url, {"versions": [raw_install]}).versions[0]
+            except Exception as ex:
+                raise InvalidInstallError(f"Invalid package installation metadata: {ex}") from ex
+
+            required = (
+                "id", "sort-version", "company", "tag", "install-for",
+                "run-for", "display-name", "executable", "url",
+            )
+            missing = [k for k in required if k not in install]
+            if missing:
+                raise InvalidInstallError(
+                    "Package metadata is missing required fields: " + ", ".join(missing)
+                )
+            install_id = install["id"]
+            device_name = install_id.split(".", 1)[0].casefold() if isinstance(install_id, str) else ""
+            if (not isinstance(install_id, str) or not install_id
+                    or install_id in (".", "..")
+                    or install_id[-1:] in (".", " ")
+                    or any(ord(c) < 32 or c in '<>:"/\\|?*' for c in install_id)
+                    or device_name in {"con", "prn", "aux", "nul"}
+                    or (len(device_name) == 4
+                        and device_name[:3] in {"com", "lpt"}
+                        and device_name[3] in "123456789")):
+                raise InvalidInstallError("Package metadata contains an unsafe install ID.")
+            if not install["company"] or not install["tag"] or not install["display-name"]:
+                raise InvalidInstallError(
+                    "Package metadata has an empty company, tag, or display-name."
+                )
+            if not install["install-for"] or not install["run-for"]:
+                raise InvalidInstallError(
+                    "Package metadata must provide non-empty install-for and run-for lists."
+                )
+            if any(not entry.get("tag") or not entry.get("target") for entry in install["run-for"]):
+                raise InvalidInstallError(
+                    "Package metadata contains an incomplete run-for entry."
+                )
+            if any(not tag for tag in install["install-for"]):
+                raise InvalidInstallError("Package metadata contains an empty install-for tag.")
+            if "hash" in install:
+                if not install["hash"]:
+                    raise InvalidInstallError("Package metadata contains an empty hash list.")
+                for algorithm, digest in install["hash"].items():
+                    try:
+                        digest_size = hashlib.new(algorithm).digest_size
+                    except (TypeError, ValueError) as ex:
+                        raise InvalidInstallError(
+                            f"Package metadata uses an unsupported hash algorithm: {algorithm}"
+                        ) from ex
+                    expected_length = digest_size * 2
+                    if (not digest_size or not isinstance(digest, str) or len(digest) != expected_length
+                            or any(c not in "0123456789abcdefABCDEF" for c in digest)):
+                        raise InvalidInstallError(
+                            f"Package metadata contains an invalid {algorithm} digest."
+                        )
+
+            members = {}
+            for entry in zf.infolist():
+                name = entry.filename.replace("\\", "/")
+                while name.startswith("./"):
+                    name = name[2:]
+                if name and not entry.is_dir():
+                    members.setdefault(name.casefold(), []).append(name)
+    except InvalidInstallError:
+        raise
+    except (OSError, EOFError, ValueError, zipfile.BadZipFile, RuntimeError) as ex:
+        raise InvalidInstallError(f"Unable to read package or its metadata: {ex}") from ex
+
+    def require_member(value, field):
+        path = _package_path(value, field)
+        if len(members.get(path.casefold(), ())) != 1:
+            raise InvalidInstallError(
+                f"Package metadata {field} does not identify exactly one package file: {value}"
+            )
+
+    require_member(install["executable"], "executable")
+    for entry in install["run-for"]:
+        require_member(entry["target"], "run-for target")
+    for entry in install.get("alias", ()):
+        alias_name = entry.get("name")
+        if (not isinstance(alias_name, str) or not alias_name
+                or alias_name in (".", "..")
+                or alias_name[-1:] in (".", " ")
+                or any(ord(c) < 32 or c in '<>:"/\\|?*' for c in alias_name)):
+            raise InvalidInstallError("Package metadata contains an unsafe alias name.")
+        require_member(entry["target"], "alias target")
+
+    return install
+
+
+def _download_direct_file(cmd, source, dest, *, on_progress=None):
+    from .urlutils import extract_url_auth
+
+    def find_credentials(url):
+        credentials = extract_url_auth(url)
+        if credentials:
+            return credentials
+        if cmd.username:
+            return cmd.username, cmd.password or ""
+        return None
+
+    ensure_tree(dest)
+    LOGGER.debug("Downloading direct package input from %s", sanitise_url(source))
+    try:
+        _urlretrieve(
+            source,
+            dest,
+            on_progress=on_progress,
+            on_auth_request=find_credentials,
+            on_cancel=lambda: cmd.ask_yn("Abort download?"),
+            proxy_info=cmd,
+        )
+    except Exception as ex:
+        LOGGER.error("Unable to access %s at %s: %s",
+                     "catalog" if dest.suffix == ".cat" else "package",
+                     sanitise_url(source), ex)
+        raise
+    return dest
 
 
 def _expand_versions_by_tag(versions):
@@ -151,6 +300,8 @@ def download_package(cmd, install, dest, cache, *, on_progress=None, urlretrieve
 def validate_package(install, dest, *, delete=True):
     if "hash" in install:
         LOGGER.debug("Starting hash validation of %s", dest)
+
+
         try:
             with open(dest, "rb") as f:
                 _multihash(f, install["hash"])
@@ -394,6 +545,37 @@ def _same_install(i, j):
     return i["id"] == j["id"] and i["sort-version"] == j["sort-version"]
 
 
+def _select_existing_install(cmd, install, installed, tag=None):
+    existing = [i for i in (installed or ()) if i["id"].casefold() == install["id"].casefold()]
+    if not existing:
+        return install
+
+    current = existing[0]
+    if cmd.force:
+        LOGGER.warn("Overwriting existing %s install because of --force.", current["display-name"])
+        return install
+
+    if cmd.repair:
+        return current
+
+    if cmd.update:
+        if install["sort-version"] > current["sort-version"]:
+            return install
+        LOGGER.info("%s is already up to date.", current["display-name"])
+        return None
+
+    if (not _same_install(install, current)
+        and not install_matches_any(current, [tag])):
+        if cmd.ask_yn("!Y!Your existing %s install will be replaced by %s. Continue?!W!",
+                      current["display-name"], install["display-name"]):
+            return install
+        LOGGER.debug("Not overwriting existing install.")
+        return None
+
+    LOGGER.info("%s is already installed.", current["display-name"])
+    return None
+
+
 def _find_one(cmd, source, tag, *, installed=None, by_id=False, allow_pre=True):
     if by_id:
         LOGGER.debug("Searching for Python with ID %s", tag)
@@ -414,37 +596,7 @@ def _find_one(cmd, source, tag, *, installed=None, by_id=False, allow_pre=True):
 
     if by_id:
         return install
-
-    existing = [i for i in (installed or ()) if i["id"].casefold() == install["id"].casefold()]
-    if not existing:
-        return install
-
-    if cmd.force:
-        LOGGER.warn("Overwriting existing %s install because of --force.", existing[0]["display-name"])
-        return install
-
-    if cmd.repair:
-        return existing[0]
-
-    if cmd.update:
-        if install["sort-version"] > existing[0]["sort-version"]:
-            return install
-        LOGGER.info("%s is already up to date.", existing[0]["display-name"])
-        return None
-
-    # Return the package if it was requested in a way that wouldn't have
-    # selected the existing package (e.g. full version match)
-    if (not _same_install(install, existing[0])
-        and not install_matches_any(existing[0], [tag])):
-        if cmd.ask_yn("!Y!Your existing %s install will be replaced by " +
-                      "%s. Continue?!W!", existing[0]["display-name"],
-                      install["display-name"]):
-            return install
-        LOGGER.debug("Not overwriting existing install.")
-        return None
-
-    LOGGER.info("%s is already installed.", existing[0]["display-name"])
-    return None
+    return _select_existing_install(cmd, install, installed, tag)
 
 
 def _download_one(cmd, source, install, download_dir, *, must_copy=False):
@@ -561,7 +713,7 @@ def _restore_site(cmd, state):
             LOGGER.verbose("TRACEBACK", exc_info=True)
 
 
-def _install_one(cmd, source, install, *, target=None):
+def _install_one(cmd, source, install, *, target=None, package=None):
     if cmd.repair:
         LOGGER.info("Repairing %s.", install['display-name'])
     elif cmd.update:
@@ -574,7 +726,8 @@ def _install_one(cmd, source, install, *, target=None):
         LOGGER.info("Skipping rest of install due to --dry-run")
         return
 
-    package = _download_one(cmd, source, install, cmd.download_dir)
+    if package is None:
+        package = _download_one(cmd, source, install, cmd.download_dir)
 
     dest = target or (cmd.install_dir / install["id"])
     metadata_dest = dest / "__install__.json"
@@ -752,6 +905,9 @@ def execute(cmd):
         # Ensure we always do clean installs when --force specified
         cmd.repair = False
         cmd.update = False
+
+    if getattr(cmd, "file", None):
+        return _execute_file_install(cmd)
 
     if cmd.automatic:
         if not cmd.automatic_install:
@@ -960,3 +1116,78 @@ def execute(cmd):
             LOGGER.info("!B!" + "*" * CONSOLE_MAX_WIDTH + "!W!")
 
         LOGGER.debug("END install_command.execute")
+
+
+def _execute_file_install(cmd):
+    import tempfile
+    import zipfile
+
+    if cmd.automatic:
+        if not cmd.automatic_install:
+            raise AutomaticInstallDisabledError()
+        raise ArgumentError("--file cannot be used for automatic installs")
+
+    temp_dir = Path(tempfile.mkdtemp(prefix="pymanager-"))
+    package = temp_dir / "package.zip"
+    cat_file = temp_dir / "package.cat" if cmd.cat_file else None
+    try:
+        try:
+            with ProgressPrinter("Downloading", maxwidth=CONSOLE_MAX_WIDTH) as on_progress:
+                _download_direct_file(cmd, cmd.file, package, on_progress=on_progress)
+
+            if cmd.cat_file:
+                from _native import verify_trust
+                with ProgressPrinter("Downloading catalog", maxwidth=CONSOLE_MAX_WIDTH) as on_progress:
+                    _download_direct_file(cmd, cmd.cat_file, cat_file, on_progress=on_progress)
+                settings = getattr(cmd, "source_settings", {}).get(sanitise_url(cmd.file), {})
+                try:
+                    verify_trust(
+                        package,
+                        cat_file,
+                        settings.get("required_root_subject"),
+                        settings.get("required_publisher_subject"),
+                        settings.get("required_publisher_eku"),
+                    )
+                except OSError as ex:
+                    LOGGER.error("The package catalog could not be verified: %s", ex)
+                    raise
+                LOGGER.info("The package catalog signature was successfully verified.")
+                # If the package metadata also carries a digest, keep the
+                # existing package hash check as an additional constraint.
+                install = _read_install_from_package(package, cmd.file)
+                if "hash" in install:
+                    validate_package(install, package)
+            else:
+                LOGGER.warn("No catalog was provided. Package signature and integrity were not verified.")
+                install = _read_install_from_package(package, cmd.file)
+
+            cmd.tags = [tag_or_range(install["tag"])]
+            if cmd.target:
+                selected = install
+            elif cmd.repair:
+                # The supplied archive is the requested repair source. Keep its
+                # embedded metadata; _install_one retains the existing repair
+                # extraction and merge behavior.
+                selected = install
+            else:
+                installed = list(cmd.get_installs())
+                selected = _select_existing_install(cmd, install, installed, cmd.tags[0])
+            if not selected:
+                return
+
+            _install_one(cmd, None, selected, target=Path(cmd.target) if cmd.target else None, package=package)
+            if not cmd.target and not cmd.dry_run:
+                update_all_shortcuts(cmd)
+                print_cli_shortcuts(cmd)
+        except (ArgumentError, AutomaticInstallDisabledError):
+            raise
+        except Exception as ex:
+            if isinstance(ex, (InvalidInstallError, HashMismatchError, zipfile.BadZipFile, ValueError)):
+                LOGGER.error("Unable to install package from %s: %s", sanitise_url(cmd.file), ex)
+            elif isinstance(ex, (OSError, RuntimeError)):
+                LOGGER.error("Unable to install package from %s: %s", sanitise_url(cmd.file), ex)
+            return _fatal_install_error(cmd, ex)
+    finally:
+        rmtree(temp_dir)
+
+

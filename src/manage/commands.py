@@ -198,6 +198,8 @@ CLI_SCHEMA = {
     "install": {
         "s": ("source", _NEXT),
         "source": ("source", _NEXT),
+        "file": ("file", _NEXT),
+        "cat-file": ("cat_file", _NEXT),
         "t": ("target", _NEXT),
         "target": ("target", _NEXT),
         "d": ("download", _NEXT),
@@ -423,14 +425,18 @@ class BaseCommand:
         set_next = None
         seen_cmd = False
         _set_args = set()
+        cli_args = set()
         self.args = []
         for a in args:
             if set_next:
+                if set_next in ("file", "cat-file") and a.startswith(("-", "/")):
+                    raise ArgumentError(f"Expected a value for --{set_next}")
                 key, value, *opts = cmd_args[set_next]
                 if value is _NEXT and opts:
                     a = opts[0](a)
                 setattr(self, key, a)
                 _set_args.add(key)
+                cli_args.add(key)
                 set_next = None
             elif not seen_cmd and a.lower() == self.CMD:
                 # Check once to handle legacy commands with - prefix
@@ -455,10 +461,12 @@ class BaseCommand:
                             v = opts[0](v)
                         setattr(self, key, v)
                         _set_args.add(key)
+                        cli_args.add(key)
                         set_next = None
                 else:
                     setattr(self, key, value)
                     _set_args.add(key)
+                    cli_args.add(key)
                     set_next = None
             elif not seen_cmd:
                 if a.lower() != self.CMD:
@@ -466,6 +474,10 @@ class BaseCommand:
                 seen_cmd = True
             else:
                 self.args.append(a)
+
+        if set_next in ("file", "cat-file"):
+            raise ArgumentError(f"Expected a value for --{set_next}")
+        self._cli_args = cli_args
 
         # Apply log_level from the command line first, so that config loading
         # is logged (if desired).
@@ -829,15 +841,21 @@ class InstallCommand(BaseCommand):
     CMD = "install"
     HELP_LINE = ("Download new Python runtimes, or pass !B!--update!W! to " +
                  "update existing installs.")
-    USAGE_LINE = "install !B!<TAG>!W!"
+    USAGE_LINE = "install !B!<TAG>...!W! | install !B!--file=<URI|PATH>!W!"
     HELP_TEXT = r"""!G!Install command!W!
 Downloads new Python runtimes and sets up shortcuts and other registration.
 
 > py install !B![options] <TAG> [<TAG>] ...!W!
+> py install !B!--file=<URI|PATH> [--cat-file=<URI|PATH>] [options]!W!
 
 !G!Options:!W!
     -s, --source=!B!<URI>!W!
                      Specify index.json to use (!B!install.source=...!W!)
+    --file=!B!<URI|PATH>!W!
+                     Install a package archive directly
+    --cat-file=!B!<URI|PATH>!W!
+                     Verify the package archive using a signed catalog
+                     If omitted, signature and archive hash checks are skipped.
     -t, --target=!B!<PATH>!W!
                      Extract runtime to location instead of installing
     -d, --download=!B!<PATH>!W!
@@ -860,6 +878,9 @@ Downloads new Python runtimes and sets up shortcuts and other registration.
 !B!EXAMPLE:!W! Clean reinstall of 3.13
 > py install --repair 3.13
 
+!B!EXAMPLE:!W! Install a package archive and verify it with a signed catalog
+> py install --file=.\python.zip --cat-file=.\python.zip.cat
+
 !B!EXAMPLE:!W! Refresh and replace all shortcuts
 > py install --refresh
 
@@ -869,6 +890,8 @@ Downloads new Python runtimes and sets up shortcuts and other registration.
 
     source = None
     fallback_source = None
+    file = None
+    cat_file = None
     target = None
     download = None
     force = False
@@ -904,6 +927,37 @@ Downloads new Python runtimes and sets up shortcuts and other registration.
                 self.fallback_source = Path(self.fallback_source).absolute().as_uri()
             except Exception as ex:
                 raise ArgumentError("Fallback source feed is not a valid path or URL") from ex
+        if "file" in self._cli_args and not self.file:
+            raise ArgumentError("--file requires a non-empty package URI or path")
+        if "cat_file" in self._cli_args and not self.cat_file:
+            raise ArgumentError("--cat-file requires a non-empty catalog URI or path")
+        if self.file and "://" not in self.file:
+            try:
+                self.file = Path(self.file).absolute().as_uri()
+            except Exception as ex:
+                raise ArgumentError("Package source is not a valid path or URL") from ex
+        if self.cat_file and "://" not in self.cat_file:
+            try:
+                self.cat_file = Path(self.cat_file).absolute().as_uri()
+            except Exception as ex:
+                raise ArgumentError("Catalog source is not a valid path or URL") from ex
+        if self.cat_file and not self.file:
+            raise ArgumentError("--cat-file can only be used with --file")
+        if self.file:
+            if self.args:
+                raise ArgumentError("Do not specify runtime tags when using --file")
+            incompatible = {
+                "source": "--source",
+                "download": "--download",
+                "by_id": "--by-id",
+                "from_script": "--from-script",
+                "refresh": "--refresh",
+                "configure": "--configure",
+                "automatic": "--automatic",
+            }
+            for option, name in incompatible.items():
+                if option in self._cli_args:
+                    raise ArgumentError(f"{name} cannot be used with --file")
         if self.target:
             self.target = Path(self.target).absolute()
         if self.download:
